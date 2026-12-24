@@ -1,123 +1,104 @@
+const jwt = require('jsonwebtoken');
 const Student = require('../models/Student');
+const ApiError = require('../utils/ApiError');
+
+const signToken = (student) =>
+  jwt.sign({}, process.env.JWT_SECRET, { subject: student.id, expiresIn: '1h' });
+
+// Accept text only. Without this, a login body such as
+// { "email": { "$ne": null } } would reach MongoDB as a query operator.
+function requireText(body, fields) {
+  for (const field of fields) {
+    if (typeof body[field] !== 'string' || !body[field].trim()) {
+      throw new ApiError(400, `${field} is required and must be text`);
+    }
+  }
+}
 
 // @desc    Create a new student account
 // @route   POST /api/students
 exports.createStudent = async (req, res) => {
-  try {
-    const { name, regNumber, email } = req.body;
+  const body = req.body || {};
+  requireText(body, ['name', 'regNumber', 'email', 'password']);
+  const { name, regNumber, email, password } = body;
 
-    if (!name || !regNumber || !email) {
-      return res.status(400).json({
-        success: false,
-        message: 'Name, registration number, and email are all required',
-      });
-    }
-
-    const student = await Student.create({ name, regNumber, email });
-
-    return res.status(201).json({
-      success: true,
-      message: 'Student account created successfully',
-      data: student,
-    });
-  } catch (error) {
-    // Duplicate key error (regNumber or email already exists)
-    if (error.code === 11000) {
-      const field = Object.keys(error.keyPattern)[0];
-      return res.status(409).json({
-        success: false,
-        message: `A student with that ${field} already exists`,
-      });
-    }
-    return res.status(500).json({ success: false, message: error.message });
+  // bcrypt ignores everything after 72 bytes, so don't accept longer ones.
+  if (password.length < 8 || Buffer.byteLength(password) > 72) {
+    throw new ApiError(400, 'Password must be between 8 and 72 characters');
   }
+
+  const student = new Student({ name, regNumber, email });
+  await student.setPassword(password);
+  await student.save();
+
+  res.status(201).json({
+    success: true,
+    message: 'Student account created successfully',
+    token: signToken(student),
+    data: student,
+  });
 };
 
-// @desc    Get a single student's own details
+// @desc    Log in and get a token
+// @route   POST /api/students/login
+exports.login = async (req, res) => {
+  const body = req.body || {};
+  requireText(body, ['email', 'password']);
+
+  const student = await Student.findOne({ email: body.email.trim().toLowerCase() }).select(
+    '+passwordHash'
+  );
+  // Same message either way, so nobody can test which emails have accounts.
+  if (!student || !(await student.checkPassword(body.password))) {
+    throw new ApiError(401, 'Incorrect email or password');
+  }
+
+  res.json({ success: true, token: signToken(student), data: student });
+};
+
+// @desc    Get your own details
 // @route   GET /api/students/:id
 exports.getStudent = async (req, res) => {
-  try {
-    const student = await Student.findById(req.params.id);
+  const student = await Student.findById(req.params.id);
+  if (!student) throw new ApiError(404, 'Student not found');
 
-    if (!student) {
-      return res.status(404).json({ success: false, message: 'Student not found' });
-    }
-
-    return res.status(200).json({ success: true, data: student });
-  } catch (error) {
-    // Invalid ObjectId format
-    if (error.kind === 'ObjectId') {
-      return res.status(400).json({ success: false, message: 'Invalid student ID' });
-    }
-    return res.status(500).json({ success: false, message: error.message });
-  }
+  res.json({ success: true, data: student });
 };
 
-// @desc    Update student profile — ONLY name and regNumber allowed
+// @desc    Update your profile. ONLY name and regNumber are allowed.
 // @route   PUT /api/students/:id
 exports.updateStudent = async (req, res) => {
-  try {
-    const { name, regNumber, email } = req.body;
-
-    // Enforce restriction: email cannot be updated
-    if (email !== undefined) {
-      return res.status(403).json({
-        success: false,
-        message: 'Email address cannot be updated. Only name and registration number can be changed.',
-      });
-    }
-
-    const updates = {};
-    if (name !== undefined) updates.name = name;
-    if (regNumber !== undefined) updates.regNumber = regNumber;
-
-    if (Object.keys(updates).length === 0) {
-      return res.status(400).json({
-        success: false,
-        message: 'Provide at least a name or registration number to update',
-      });
-    }
-
-    const student = await Student.findByIdAndUpdate(req.params.id, updates, {
-      new: true,
-      runValidators: true,
-    });
-
-    if (!student) {
-      return res.status(404).json({ success: false, message: 'Student not found' });
-    }
-
-    return res.status(200).json({
-      success: true,
-      message: 'Student profile updated successfully',
-      data: student,
-    });
-  } catch (error) {
-    if (error.code === 11000) {
-      return res.status(409).json({
-        success: false,
-        message: 'That registration number is already in use',
-      });
-    }
-    return res.status(500).json({ success: false, message: error.message });
+  const body = req.body || {};
+  if (body.email !== undefined) {
+    throw new ApiError(
+      403,
+      'Email address cannot be updated. Only name and registration number can be changed.'
+    );
   }
+
+  const fields = ['name', 'regNumber'].filter((field) => body[field] !== undefined);
+  if (fields.length === 0) {
+    throw new ApiError(400, 'Provide at least a name or registration number to update');
+  }
+  requireText(body, fields);
+
+  const student = await Student.findById(req.params.id);
+  if (!student) throw new ApiError(404, 'Student not found');
+  for (const field of fields) student[field] = body[field];
+  await student.save({ validateModifiedOnly: true });
+
+  res.json({
+    success: true,
+    message: 'Student profile updated successfully',
+    data: student,
+  });
 };
 
-// @desc    Delete a student account
+// @desc    Delete your account
 // @route   DELETE /api/students/:id
 exports.deleteStudent = async (req, res) => {
-  try {
-    const student = await Student.findByIdAndDelete(req.params.id);
+  const student = await Student.findByIdAndDelete(req.params.id);
+  if (!student) throw new ApiError(404, 'Student not found');
 
-    if (!student) {
-      return res.status(404).json({ success: false, message: 'Student not found' });
-    }
-
-    return res.status(200).json({
-      success: true,
-      message: 'Student account deleted successfully',
-    });
-  } catch (error) {
-    return res.status(500).json({ success: false, message: error.message });
-  }
+  res.json({ success: true, message: 'Student account deleted successfully' });
 };

@@ -1,30 +1,16 @@
 require('dotenv').config();
-const express = require('express');
 const mongoose = require('mongoose');
-const studentRoutes = require('./routes/studentRoutes');
+const app = require('./app');
 
-const app = express();
+const { PORT = 5000, MONGO_URI, JWT_SECRET } = process.env;
 
-// Middleware
-app.use(express.json());
-
-// Routes
-app.use('/api/students', studentRoutes);
-
-// Root route (just to confirm the API is alive)
-app.get('/', (req, res) => {
-  res.send('Student Portal API is running');
-});
-
-// 404 handler
-app.use((req, res) => {
-  res.status(404).json({ success: false, message: 'Route not found' });
-});
-
-const PORT = process.env.PORT || 5000;
+if (!MONGO_URI || !JWT_SECRET) {
+  console.error('Set MONGO_URI and JWT_SECRET in your .env file (see .env.example)');
+  process.exit(1);
+}
 
 mongoose
-  .connect(process.env.MONGO_URI)
+  .connect(MONGO_URI)
   .then(() => {
     console.log('MongoDB connected');
     app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
